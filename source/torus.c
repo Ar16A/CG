@@ -88,9 +88,6 @@ TorusMesh torus_create(
             mesh.vertices[index].z =
                 minor_radius * sin_theta;
 
-            /*
-             * Нормаль.
-             */
 
             mesh.vertices[index].nx =
                 cos_theta * cos_phi;
@@ -103,9 +100,7 @@ TorusMesh torus_create(
         }
     }
 
-    /*
-     * Соединяем вершины треугольниками.
-     */
+    
 
     unsigned int index = 0;
 
