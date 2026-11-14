@@ -6,7 +6,7 @@ struct GLFWwindow;
 
 namespace application {
 
-	bool initialize(GLFWwindow* window);
+	bool initialize();
 	void shutdown();
 
 	void update(double time);

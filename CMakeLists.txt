@@ -9,6 +9,8 @@ add_executable(${PROJECT_NAME}
 	source/application.cpp
 	source/torus.c
 	source/torus.h
+	source/lodepng.cpp
+	source/lodepng.hpp
 )
 
 if(LINUX)
@@ -30,8 +32,10 @@ endif()
 
 set_target_properties(${PROJECT_NAME} PROPERTIES CXX_STANDARD_REQUIRED TRUE CXX_STANDARD 20)
 
-
-target_compile_definitions(${PROJECT_NAME} PRIVATE SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders")
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
+    TEXTURE_DIR="${CMAKE_SOURCE_DIR}/textures"
+)
 
 FetchContent_Declare(
 	glfw
