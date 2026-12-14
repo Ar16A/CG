@@ -3,11 +3,13 @@
 layout(location = 0) in vec3 inWorldPosition;
 layout(location = 1) in vec3 inWorldNormal;
 layout(location = 2) in vec2 inUV;
+layout(location = 3) in vec4 inShadowPosition; // ЛАБА 4: точка «глазами солнца»
 
 layout(location = 0) out vec4 outColor;
 
 layout(std140, set = 0, binding = 0) uniform SceneUniforms {
     mat4  view_projection;
+    mat4  shadow_projection;
     vec3  camera_position;
     vec3  directional_light_direction;
     vec3  directional_light_color;
@@ -23,6 +25,9 @@ layout(std140, set = 1, binding = 0) uniform ObjectUniforms {
 } object;
 
 layout(set = 2, binding = 0) uniform sampler2D albedoTexture;
+
+// ЛАБА 4: карта теней + сэмплер со сравнением глубины (LESS) одним «кортежем»
+layout(set = 3, binding = 0) uniform sampler2DShadow shadowMap;
 
 layout(push_constant) uniform SamplingConstants {
     int   mode;
@@ -43,6 +48,17 @@ struct PointLight {
 layout(std430, set = 0, binding = 1) readonly buffer PointLights {
     PointLight point_lights[];
 };
+
+// ЛАБА 4: возвращает 1.0, если точка освещена солнцем, и 0.0, если в тени.
+float sunShadow(vec4 shadowPosition) {
+    // переводим координату «глазами солнца» из clip space в [0..1]:
+    vec3 sc = shadowPosition.xyz / shadowPosition.w; // w у ортопроекции всегда 1, деление для общности
+    vec2 uv = sc.xy * 0.5 + 0.5;                     // xy: [-1..1] -> [0..1] (координаты текстуры)
+    // сэмплер настроен на сравнение LESS: он сам сравнивает sc.z (наша глубина)
+    // с глубиной, записанной в карте теней, и вернёт 1.0 (свет) или 0.0 (тень).
+    // За краями карты вернётся белая граница (глубина 1.0) = «там всё освещено».
+    return texture(shadowMap, vec3(uv, sc.z));
+}
 
 vec3 sampleAlbedo(vec2 uv) {
     float t = sampling.time * sampling.speed;
@@ -126,8 +142,11 @@ void main() {
     vec3 color = scene.ambient_light * Kd;
 
     vec3 l_dir = -normalize(scene.directional_light_direction);
-    color += blinn_phong(n, v, l_dir, scene.directional_light_color, Kd, Ks);
+    vec3 sun = blinn_phong(n, v, l_dir, scene.directional_light_color, Kd, Ks);
+    sun *= sunShadow(inShadowPosition); // ЛАБА 4: тень гасит солнечный свет
+    color += sun;
 
+    // точечные источники тени не отбрасывают (это дополнительное задание на «5»)
     for (uint i = 0u; i < scene.point_light_count; ++i) {
         vec3  to_light = point_lights[i].position - inWorldPosition;
         float dist2 = max(dot(to_light, to_light), 1e-4);

@@ -195,7 +195,7 @@ namespace graphics::internal {
 
 			if (vkAllocateCommandBuffers(context.device, &command_buffer,
 				&vk_imgui_command_buffer) != VK_SUCCESS) {
-				std::cerr << "Failed to create Vulkan command buffer for ImGUI rendering\n";
+				std::cerr << "Failed to allocate Vulkan command buffer for ImGUI rendering\n";
 				return false;
 			}
 
@@ -257,6 +257,7 @@ namespace graphics::internal {
 				.build();
 			if (!sb_result) {
 				std::cerr << sb_result.error().message() << '\n';
+				return false;
 			}
 
 			auto vkb_swapchain = sb_result.value();
@@ -389,9 +390,15 @@ namespace graphics::internal {
 	bool initialize(GLFWwindow* const window) {
 		vkb::InstanceBuilder ib;
 
-		auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
+		// FIX 1: dynamic rendering (vkCmdBeginRendering) is core since Vulkan 1.3.
+		// With API 1.1 the function pointer stays NULL -> crash at address 0x0.
+		auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 3, 0))
 			.request_validation_layers()
 			.build();
+		if (!ibr) {
+			std::cerr << ibr.error().message() << '\n';
+			return false;
+		}
 
 		auto vkb_instance = ibr.value();
 		vk_instance = vkb_instance.instance;
@@ -406,7 +413,9 @@ namespace graphics::internal {
 
 		vkb::PhysicalDeviceSelector pds(vkb_instance, vk_surface);
 
+		// FIX 2: the selected physical device must also support Vulkan 1.3.
 		auto pds_result = pds.prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
+			.set_minimum_version(1, 3)
 			.require_present()
 			.select();
 		if (!pds_result) {
@@ -422,9 +431,14 @@ namespace graphics::internal {
 			return false;
 		}
 
+		// FIX 3: dynamicRendering must be explicitly enabled at device creation.
+		VkPhysicalDeviceVulkan13Features features13{};
+		features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+		features13.dynamicRendering = VK_TRUE;
+
 		vkb::DeviceBuilder db(vkb_physical_device);
 
-		auto db_result = db.build();
+		auto db_result = db.add_pNext(&features13).build();
 		if (!db_result) {
 			std::cerr << db_result.error().message() << '\n';
 			return false;
@@ -634,7 +648,7 @@ namespace graphics::internal {
 		}
 
 		if (vkCreateFence(context.device, &fence, nullptr, &vk_fence_frame_in_flight) != VK_SUCCESS) {
-			std::cerr << "Failed to create Vulkan semaphore for image in flight\n";
+			std::cerr << "Failed to create Vulkan fence for image in flight\n";
 			return false;
 		}
 
@@ -670,6 +684,11 @@ namespace graphics::internal {
 	}
 
 	void shutdown() {
+		// FIX 4: guard against shutdown after a failed/partial initialization.
+		if (context.device == VK_NULL_HANDLE) {
+			return;
+		}
+
 		vkQueueWaitIdle(context.graphics_queue);
 
 		ImGui_ImplVulkan_Shutdown();
@@ -740,7 +759,7 @@ namespace graphics::internal {
 			break;
 
 		default:
-			std::cerr << "Failed to present Vulkan swapchain image\n";
+			std::cerr << "Failed to acquire Vulkan swapchain image\n";
 			return {};
 		}
 
@@ -789,7 +808,8 @@ namespace graphics::internal {
 			vk_swapchain_resize_require) {
 			rebuildSwapchain(vk_swapchain_resize_width, vk_swapchain_resize_height);
 		}
-		else {
+		// FIX 5: do not report an error when presentation actually succeeded.
+		else if (result != VK_SUCCESS) {
 			std::cerr << "Failed to present Vulkan swapchain image\n";
 		}
 	}

@@ -218,4 +218,25 @@ namespace lab_math {
         };
     }
 
+    // Lab 4: View matrix that stands at 'eye' and looks at 'center'.
+    // Forward is +Z (same convention as directionFromYawPitch).
+    // Rows of the matrix are the sun's axes in world space.
+    inline Mat4 lookAt(const Vec3& eye, const Vec3& center, const Vec3& up) {
+        const Vec3 forward = normalize(sub(center, eye));
+        const Vec3 right = normalize(cross(up, forward));
+        const Vec3 realUp = cross(forward, right);
+
+        Mat4 result = identity();
+
+        result.m[0][0] = right.x;    result.m[0][1] = right.y;    result.m[0][2] = right.z;
+        result.m[1][0] = realUp.x;   result.m[1][1] = realUp.y;   result.m[1][2] = realUp.z;
+        result.m[2][0] = forward.x;  result.m[2][1] = forward.y;  result.m[2][2] = forward.z;
+
+        result.m[0][3] = -dot(right, eye);
+        result.m[1][3] = -dot(realUp, eye);
+        result.m[2][3] = -dot(forward, eye);
+
+        return result;
+    }
+
 }

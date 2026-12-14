@@ -27,9 +27,9 @@ int torus_generate(TorusVertex* vertices, unsigned int* indices,
             vertices[vertex].position[1] = ring * su;
             vertices[vertex].position[2] = minor_radius * sv;
 
-            vertices[vertex].normal[0] = cv * cu;
-            vertices[vertex].normal[1] = cv * su;
-            vertices[vertex].normal[2] = sv;
+            vertices[vertex].normal[0] = -cv * cu;
+            vertices[vertex].normal[1] = -cv * su;
+            vertices[vertex].normal[2] = -sv;
 
             vertices[vertex].uv[0] = u;
             vertices[vertex].uv[1] = v;

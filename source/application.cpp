@@ -1,4 +1,4 @@
-#include "application.hpp"
+﻿#include "application.hpp"
 #include "math.hpp"
 
 #include <algorithm>
@@ -65,6 +65,7 @@ namespace application {
 
         struct SceneUniforms {
             float viewProjection[16];
+            float shadowProjection[16]; // ЛАБА 4: матрица «глазами солнца»
             alignas(16) float cameraPosition[3];
             alignas(16) float directionalDirection[3];
             alignas(16) float directionalColor[3];
@@ -72,12 +73,13 @@ namespace application {
             uint32_t pointLightCount;
         };
 
-        static_assert(offsetof(SceneUniforms, cameraPosition) == 64, "std140 layout mismatch");
-        static_assert(offsetof(SceneUniforms, directionalDirection) == 80, "std140 layout mismatch");
-        static_assert(offsetof(SceneUniforms, directionalColor) == 96, "std140 layout mismatch");
-        static_assert(offsetof(SceneUniforms, ambientLight) == 112, "std140 layout mismatch");
-        static_assert(offsetof(SceneUniforms, pointLightCount) == 124, "std140 layout mismatch");
-        static_assert(sizeof(SceneUniforms) == 128, "std140 layout mismatch");
+        static_assert(offsetof(SceneUniforms, shadowProjection) == 64, "std140 layout mismatch");
+        static_assert(offsetof(SceneUniforms, cameraPosition) == 128, "std140 layout mismatch");
+        static_assert(offsetof(SceneUniforms, directionalDirection) == 144, "std140 layout mismatch");
+        static_assert(offsetof(SceneUniforms, directionalColor) == 160, "std140 layout mismatch");
+        static_assert(offsetof(SceneUniforms, ambientLight) == 176, "std140 layout mismatch");
+        static_assert(offsetof(SceneUniforms, pointLightCount) == 188, "std140 layout mismatch");
+        static_assert(sizeof(SceneUniforms) == 192, "std140 layout mismatch");
 
         struct ObjectUniforms {
             float model[16];
@@ -193,22 +195,51 @@ namespace application {
         Torus tori[torus_count];
         Mesh torusMesh;
 
+        // ===== ЛАБА: пол =====
+        const uint32_t floorObjectSlot = 1;   // слот пола в objectUniformBuffer (слот 0 занят тором)
+        const float floorHalfSize = 6.0f;     // половина стороны квадрата пола (квадрат 12x12)
+        Mesh floorMesh;                       // геометрия пола (4 вершины, 2 треугольника)
+        VkDescriptorSet floorMaterialDescriptorSet = nullptr; // текстура пола
+
+        // ===== ЛАБОРАТОРНАЯ 4: карта теней =====
+        const uint32_t shadowMapSize = 2048;        // разрешение карты теней (больше = чётче тень)
+        const float sunDistance = 12.0f;            // насколько далеко от сцены «висит» солнце
+        const Vec3 sceneCenter{ 0.0f, 0.0f, 0.0f }; // точка, на которую смотрит солнце
+
+        VkFormat shadowFormat = VK_FORMAT_UNDEFINED;
+        VkImage shadowImage = nullptr;              // сама текстура глубины 2048x2048
+        VmaAllocation shadowAllocation = nullptr;   // память под неё
+        VkImageView shadowView = nullptr;           // «слайс» текстуры для шейдера
+        VkSampler shadowSampler = nullptr;          // сэмплер СО СРАВНЕНИЕМ (LESS) — по заданию
+        VkDescriptorSetLayout shadowMapLayout = nullptr;     // set3 основного конвейера: sampler2DShadow
+        VkDescriptorSet shadowMapDescriptorSet = nullptr;
+        VkDescriptorSetLayout shadowUniformLayout = nullptr; // set0 теневого конвейера: одна матрица
+        VkDescriptorSet shadowUniformDescriptorSet = nullptr;
+        GpuBuffer shadowUniformBuffer;              // буфер с матрицей «глазами солнца»
+        VkPipelineLayout shadowPipelineLayout = nullptr;
+        VkPipeline shadowPipeline = nullptr;        // конвейер с ОДНИМ вершинным шейдером
+        VkShaderModule shadowVertexShader = nullptr;
+
+        float shadowArea = 5.0f;       // половина стороны квадрата ортопроекции (слайдер «площадь»)
+        float shadowDepthBias = 1.25f; // сдвиг глубины (слайдер depth bias)
+
         float perspectiveFovDegrees = 55.0f;
         float nearPlane = 0.1f;
         float farPlane = 60.0f;
 
-        const Vec3 orbitCenter{ 0.0f, 0.0f, 0.0f };
-        float cameraDistance = 7.0f;
-        float cameraYawDegrees = 0.0f;
-        float cameraPitchDegrees = 15.0f;
+        Vec3 orbitCenter{ 0.0f, 0.5f, 0.0f }; // точка, вокруг которой летает камера (двигается на WASD)
+        float cameraDistance = 8.0f;
+        float cameraYawDegrees = -20.0f;
+        float cameraPitchDegrees = 22.0f;
 
         float ambientColor[3] = { 1.0f, 1.0f, 1.0f };
         float ambientIntensity = 0.08f;
 
         float directionalColor[3] = { 1.0f, 1.0f, 1.0f };
         float directionalIntensity = 1.0f;
-        float directionalYawDegrees = 0.0f;
-        float directionalPitchDegrees = -45.0f;
+        float directionalYawDegrees = 35.0f;
+        float directionalPitchDegrees = 50.0f; // солнце НАД сценой (pitch > 0 = светит сверху вниз)
+        // эти же углы использует матрица теней
 
         std::vector<GpuPointLight> pointLights;
 
@@ -903,6 +934,402 @@ namespace application {
             return true;
         }
 
+        // ===== ЛАБА: пол — большой квадрат на высоте y = 0, нормали смотрят вверх =====
+        bool createFloorMesh() {
+            const Vertex vertices[4] = {
+                { { -floorHalfSize, 0.0f, -floorHalfSize }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f } },
+                { {  floorHalfSize, 0.0f, -floorHalfSize }, { 0.0f, 1.0f, 0.0f }, { 4.0f, 0.0f } },
+                { {  floorHalfSize, 0.0f,  floorHalfSize }, { 0.0f, 1.0f, 0.0f }, { 4.0f, 4.0f } },
+                { { -floorHalfSize, 0.0f,  floorHalfSize }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 4.0f } },
+            };
+            const uint32_t indices[6] = { 0, 2, 1, 0, 3, 2 };
+
+            const size_t vertexBytes = sizeof(vertices);
+            const size_t indexBytes = sizeof(indices);
+
+            if (!createDeviceBuffer(vertexBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, floorMesh.vertexBuffer) ||
+                !uploadToBuffer(floorMesh.vertexBuffer, vertices, vertexBytes)) {
+                return false;
+            }
+
+            if (!createDeviceBuffer(indexBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, floorMesh.indexBuffer) ||
+                !uploadToBuffer(floorMesh.indexBuffer, indices, indexBytes)) {
+                return false;
+            }
+
+            floorMesh.indexCount = 6;
+            return true;
+        }
+
+        
+        Mat4 lookAtMatrix(const Vec3& eye, const Vec3& center, const Vec3& up) {
+            const Vec3 f = lab_math::normalize(lab_math::sub(center, eye)); // «вперёд»
+            const Vec3 s = lab_math::normalize(lab_math::cross(up, f));     // «вправо»
+            const Vec3 u = lab_math::cross(f, s);                           // «вверх»
+
+            Mat4 result = lab_math::identity();
+            result.m[0][0] = s.x; result.m[0][1] = s.y; result.m[0][2] = s.z;
+            result.m[1][0] = u.x; result.m[1][1] = u.y; result.m[1][2] = u.z;
+            result.m[2][0] = f.x; result.m[2][1] = f.y; result.m[2][2] = f.z;
+            result.m[0][3] = -lab_math::dot(s, eye);
+            result.m[1][3] = -lab_math::dot(u, eye);
+            result.m[2][3] = -lab_math::dot(f, eye);
+            return result;
+        }
+
+        
+        bool findShadowFormat() {
+            const VkFormat candidates[] = {
+                VK_FORMAT_D32_SFLOAT,
+                VK_FORMAT_D24_UNORM_S8_UINT,
+                VK_FORMAT_D32_SFLOAT_S8_UINT,
+            };
+
+            for (VkFormat format : candidates) {
+                VkFormatProperties properties{};
+                vkGetPhysicalDeviceFormatProperties(context.physical_device, format, &properties);
+
+                if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+                    shadowFormat = format;
+                    return true;
+                }
+            }
+
+            std::cerr << "No supported shadow map depth format found\n";
+            return false;
+        }
+
+        // ===== ЛАБОРАТОРНАЯ 4: текстура глубины + сэмплер со сравнением =========
+        bool createShadowResources() {
+            if (!findShadowFormat()) {
+                return false;
+            }
+
+            // 1) Квадратное изображение 2048x2048 — это и есть карта теней
+            const VkImageCreateInfo imageInfo = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = shadowFormat,
+                .extent = { shadowMapSize, shadowMapSize, 1 },
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | // рисуем глубину
+                         VK_IMAGE_USAGE_SAMPLED_BIT,                   // читаем в шейдере
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            };
+
+            const VmaAllocationCreateInfo allocationInfo = {
+                .usage = VMA_MEMORY_USAGE_AUTO,
+                .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            };
+
+            if (vmaCreateImage(context.allocator, &imageInfo, &allocationInfo,
+                &shadowImage, &shadowAllocation, nullptr) != VK_SUCCESS) {
+                std::cerr << "Failed to create shadow map image\n";
+                return false;
+            }
+
+            // 2) View на изображение (только компонент глубины)
+            const VkImageViewCreateInfo viewInfo = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = shadowImage,
+                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = shadowFormat,
+                .subresourceRange = {
+                    .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            };
+
+            if (vkCreateImageView(context.device, &viewInfo, nullptr, &shadowView) != VK_SUCCESS) {
+                std::cerr << "Failed to create shadow map image view\n";
+                return false;
+            }
+
+            
+            const VkSamplerCreateInfo samplerInfo = {
+                .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                .magFilter = VK_FILTER_LINEAR,
+                .minFilter = VK_FILTER_LINEAR,
+                .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                .compareEnable = VK_TRUE,
+                .compareOp = VK_COMPARE_OP_LESS,
+                .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, // за краями карты = свет
+            };
+
+            if (vkCreateSampler(context.device, &samplerInfo, nullptr, &shadowSampler) != VK_SUCCESS) {
+                std::cerr << "Failed to create shadow comparison sampler\n";
+                return false;
+            }
+
+            // 4) Layout set3 основного конвейера: sampler2DShadow из фрагментного шейдера
+            const VkDescriptorSetLayoutBinding mapBinding = {
+                .binding = 0,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = 1,
+                .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+            };
+
+            const VkDescriptorSetLayoutCreateInfo mapLayoutInfo = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                .bindingCount = 1,
+                .pBindings = &mapBinding,
+            };
+
+            if (vkCreateDescriptorSetLayout(context.device, &mapLayoutInfo, nullptr,
+                &shadowMapLayout) != VK_SUCCESS) {
+                std::cerr << "Failed to create shadow map descriptor layout\n";
+                return false;
+            }
+
+            // 5) Layout set0 теневого конвейера: одна матрица в uniform буфере
+            const VkDescriptorSetLayoutBinding uniformBinding = {
+                .binding = 0,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                .descriptorCount = 1,
+                .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+            };
+
+            const VkDescriptorSetLayoutCreateInfo uniformLayoutInfo = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                .bindingCount = 1,
+                .pBindings = &uniformBinding,
+            };
+
+            if (vkCreateDescriptorSetLayout(context.device, &uniformLayoutInfo, nullptr,
+                &shadowUniformLayout) != VK_SUCCESS) {
+                std::cerr << "Failed to create shadow uniform descriptor layout\n";
+                return false;
+            }
+
+            // 6) Буфер с матрицей «глазами солнца» (64 байта = mat4)
+            if (!createHostBuffer(64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, shadowUniformBuffer)) {
+                return false;
+            }
+
+            // 7) Два набора дескрипторов и их заполнение
+            const VkDescriptorSetAllocateInfo uniformAllocateInfo = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = descriptorPool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = &shadowUniformLayout,
+            };
+
+            if (vkAllocateDescriptorSets(context.device, &uniformAllocateInfo,
+                &shadowUniformDescriptorSet) != VK_SUCCESS) {
+                std::cerr << "Failed to allocate shadow uniform descriptor set\n";
+                return false;
+            }
+
+            const VkDescriptorSetAllocateInfo mapAllocateInfo = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = descriptorPool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = &shadowMapLayout,
+            };
+
+            if (vkAllocateDescriptorSets(context.device, &mapAllocateInfo,
+                &shadowMapDescriptorSet) != VK_SUCCESS) {
+                std::cerr << "Failed to allocate shadow map descriptor set\n";
+                return false;
+            }
+
+            const VkDescriptorBufferInfo shadowUniformInfo = {
+                .buffer = shadowUniformBuffer.buffer,
+                .offset = 0,
+                .range = 64,
+            };
+
+            const VkWriteDescriptorSet uniformWrite = {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = shadowUniformDescriptorSet,
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                .pBufferInfo = &shadowUniformInfo,
+            };
+
+            vkUpdateDescriptorSets(context.device, 1, &uniformWrite, 0, nullptr);
+
+            // карта теней связывается с сэмплером одним «кортежем» (текстура + сэмплер)
+            const VkDescriptorImageInfo shadowImageInfo = {
+                .sampler = shadowSampler,
+                .imageView = shadowView,
+                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+
+            const VkWriteDescriptorSet mapWrite = {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = shadowMapDescriptorSet,
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = &shadowImageInfo,
+            };
+
+            vkUpdateDescriptorSets(context.device, 1, &mapWrite, 0, nullptr);
+
+            return true;
+        }
+
+        
+        bool createShadowPipeline() {
+            if (!loadShaderModule(SHADER_DIR "/shadow.vert.spv", shadowVertexShader)) {
+                return false;
+            }
+
+            const VkPipelineShaderStageCreateInfo stage = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_VERTEX_BIT,
+                .module = shadowVertexShader,
+                .pName = "main",
+            };
+
+            const VkDescriptorSetLayout setLayouts[2] = {
+                shadowUniformLayout,       // set0: матрица солнца
+                objectDescriptorSetLayout, // set1: матрица модели — та же, что в основной сцене
+            };
+
+            const VkPipelineLayoutCreateInfo layoutInfo = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                .setLayoutCount = 2,
+                .pSetLayouts = setLayouts,
+            };
+
+            if (vkCreatePipelineLayout(context.device, &layoutInfo, nullptr,
+                &shadowPipelineLayout) != VK_SUCCESS) {
+                std::cerr << "Failed to create shadow pipeline layout\n";
+                return false;
+            }
+
+            // вершины те же, шейдер возьмёт только позицию
+            const VkVertexInputBindingDescription binding = {
+                .binding = 0,
+                .stride = sizeof(Vertex),
+                .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+            };
+
+            const VkVertexInputAttributeDescription attributes[3] = {
+                {
+                    .location = 0,
+                    .binding = 0,
+                    .format = VK_FORMAT_R32G32B32_SFLOAT,
+                    .offset = offsetof(Vertex, position),
+                },
+                {
+                    .location = 1,
+                    .binding = 0,
+                    .format = VK_FORMAT_R32G32B32_SFLOAT,
+                    .offset = offsetof(Vertex, normal),
+                },
+                {
+                    .location = 2,
+                    .binding = 0,
+                    .format = VK_FORMAT_R32G32_SFLOAT,
+                    .offset = offsetof(Vertex, uv),
+                },
+            };
+
+            const VkPipelineVertexInputStateCreateInfo vertexInput = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                .vertexBindingDescriptionCount = 1,
+                .pVertexBindingDescriptions = &binding,
+                .vertexAttributeDescriptionCount = 3,
+                .pVertexAttributeDescriptions = attributes,
+            };
+
+            const VkPipelineInputAssemblyStateCreateInfo inputAssembly = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            };
+
+            const VkPipelineViewportStateCreateInfo viewportState = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                .viewportCount = 1,
+                .scissorCount = 1,
+            };
+
+            const VkPipelineRasterizationStateCreateInfo rasterizer = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                .polygonMode = VK_POLYGON_MODE_FILL,
+                .cullMode = VK_CULL_MODE_NONE, // пол тонкий — рисуем обе стороны, чтобы не исчез
+                .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                .depthBiasEnable = VK_TRUE,    // сдвиг глубины при записи карты теней
+                .lineWidth = 1.0f,
+            };
+
+            const VkPipelineMultisampleStateCreateInfo multisampling = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+            };
+
+            const VkPipelineDepthStencilStateCreateInfo depthStencil = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+                .depthTestEnable = VK_TRUE,
+                .depthWriteEnable = VK_TRUE,
+                .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+            };
+
+            // цвет не записываем — цветовых attachment нет вообще
+            const VkPipelineColorBlendStateCreateInfo colorBlending = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                .attachmentCount = 0,
+            };
+
+            const VkDynamicState dynamicStates[3] = {
+                VK_DYNAMIC_STATE_VIEWPORT,
+                VK_DYNAMIC_STATE_SCISSOR,
+                VK_DYNAMIC_STATE_DEPTH_BIAS, // bias задается слайдером => динамический
+            };
+
+            const VkPipelineDynamicStateCreateInfo dynamicState = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                .dynamicStateCount = 3,
+                .pDynamicStates = dynamicStates,
+            };
+
+            // при динамическом рендеринге конвейер должен знать формат глубины заранее
+            const VkPipelineRenderingCreateInfo renderingInfo = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                .colorAttachmentCount = 0,
+                .depthAttachmentFormat = shadowFormat,
+            };
+
+            const VkGraphicsPipelineCreateInfo pipelineInfo = {
+                .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                .pNext = &renderingInfo,
+                .stageCount = 1,
+                .pStages = &stage,
+                .pVertexInputState = &vertexInput,
+                .pInputAssemblyState = &inputAssembly,
+                .pViewportState = &viewportState,
+                .pRasterizationState = &rasterizer,
+                .pMultisampleState = &multisampling,
+                .pDepthStencilState = &depthStencil,
+                .pColorBlendState = &colorBlending,
+                .pDynamicState = &dynamicState,
+                .layout = shadowPipelineLayout,
+                // renderPass не указываем — рисуем через vkCmdBeginRendering
+            };
+
+            if (vkCreateGraphicsPipelines(context.device, nullptr, 1, &pipelineInfo,
+                nullptr, &shadowPipeline) != VK_SUCCESS) {
+                std::cerr << "Failed to create shadow pipeline\n";
+                return false;
+            }
+
+            return true;
+        }
+
         bool createDescriptorLayouts() {
             const VkShaderStageFlags bothStages =
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -985,7 +1412,7 @@ namespace application {
             const VkDescriptorPoolSize poolSizes[4] = {
                 {
                     .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                    .descriptorCount = 1,
+                    .descriptorCount = 2, // сцена + матрица солнца (ЛАБА 4)
                 },
                 {
                     .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
@@ -997,13 +1424,14 @@ namespace application {
                 },
                 {
                     .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                    .descriptorCount = torus_count,
+                    .descriptorCount = torus_count + 2, // материалы торов + пол + карта теней
                 },
             };
 
             const VkDescriptorPoolCreateInfo poolInfo = {
                 .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                .maxSets = 2 + torus_count,
+                // сцена + объект + материалы торов + пол + матрица солнца + карта теней
+                .maxSets = 5 + torus_count,
                 .poolSizeCount = 4,
                 .pPoolSizes = poolSizes,
             };
@@ -1122,12 +1550,26 @@ namespace application {
                 }
             }
 
+            // ===== ЛАБА: отдельный материал (текстура) для пола =====
+            const VkDescriptorSetAllocateInfo floorAllocateInfo = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = descriptorPool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = &materialDescriptorSetLayout,
+            };
+            if (vkAllocateDescriptorSets(context.device, &floorAllocateInfo,
+                &floorMaterialDescriptorSet) != VK_SUCCESS) {
+                std::cerr << "Failed to allocate floor material descriptor set\n";
+                return false;
+            }
+
             return true;
         }
 
-        void updateMaterialDescriptor(Torus& torus) {
-            if (textures.empty()) return;
-            const int index = std::clamp(torus.albedoTexture, 0, static_cast<int>(textures.size()) - 1);
+        // ===== ЛАБА: привязать текстуру к любому материалу (общая функция: тор и пол) =====
+        void updateMaterialDescriptorSet(VkDescriptorSet set, int textureIndex) {
+            if (textures.empty() || set == nullptr) return;
+            const int index = std::clamp(textureIndex, 0, static_cast<int>(textures.size()) - 1);
 
             const VkDescriptorImageInfo imageInfo = {
                 .sampler = textureSampler,
@@ -1137,7 +1579,7 @@ namespace application {
 
             const VkWriteDescriptorSet write = {
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstSet = torus.materialDescriptorSet,
+                .dstSet = set,
                 .dstBinding = 0,
                 .descriptorCount = 1,
                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -1145,6 +1587,10 @@ namespace application {
             };
 
             vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
+        }
+
+        void updateMaterialDescriptor(Torus& torus) {
+            updateMaterialDescriptorSet(torus.materialDescriptorSet, torus.albedoTexture);
             torus.materialDirty = false;
         }
 
@@ -1160,15 +1606,16 @@ namespace application {
                 .size = sizeof(SamplingConstants),
             };
 
-            const VkDescriptorSetLayout setLayouts[3] = {
+            const VkDescriptorSetLayout setLayouts[4] = {
                 sceneDescriptorSetLayout,
                 objectDescriptorSetLayout,
                 materialDescriptorSetLayout,
+                shadowMapLayout, // ЛАБА 4: set3 — карта теней (sampler2DShadow)
             };
 
             const VkPipelineLayoutCreateInfo layoutInfo = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                .setLayoutCount = 3,
+                .setLayoutCount = 4,
                 .pSetLayouts = setLayouts,
                 .pushConstantRangeCount = 1,
                 .pPushConstantRanges = &pushConstantRange,
@@ -1243,7 +1690,7 @@ namespace application {
             const VkPipelineRasterizationStateCreateInfo rasterizer = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
                 .polygonMode = VK_POLYGON_MODE_FILL,
-                .cullMode = VK_CULL_MODE_BACK_BIT,
+                .cullMode = VK_CULL_MODE_NONE, // не отбрасываем задние грани: пол не пропадёт ни с одной стороны
                 .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
                 .lineWidth = 1.0f,
             };
@@ -1317,7 +1764,14 @@ namespace application {
             ImGui::ColorEdit3("Light color", directionalColor);
             ImGui::SliderFloat("Light intensity", &directionalIntensity, 0.0f, 4.0f);
             ImGui::SliderFloat("Light yaw", &directionalYawDegrees, -180.0f, 180.0f);
-            ImGui::SliderFloat("Light pitch", &directionalPitchDegrees, -89.0f, 89.0f);
+            // pitch > 0 значит солнце НАД сценой: при pitch <= 0 тени пропадут
+            ImGui::SliderFloat("Light pitch", &directionalPitchDegrees, 5.0f, 89.0f);
+            ImGui::Separator();
+            // ===== ЛАБОРАТОРНАЯ 4: два обязательных слайдера задания =====
+            // «площадь, которую покрывает матрица ортографической проекции»:
+            ImGui::SliderFloat("Shadow area (ortho size)", &shadowArea, 1.0f, 15.0f);
+            // сдвиг глубины при записи карты теней:
+            ImGui::SliderFloat("Depth bias", &shadowDepthBias, 0.0f, 5.0f);
             ImGui::Separator();
             ImGui::SliderFloat("Fov", &perspectiveFovDegrees, 20.0f, 100.0f);
             ImGui::Checkbox("Animate", &animationPlaying);
@@ -1325,9 +1779,11 @@ namespace application {
             ImGui::End();
 
             ImGui::Begin("Camera");
+            ImGui::Text("WASD - walk, Q/E - down/up");
             ImGui::Text("Drag with left mouse button to orbit");
+            ImGui::Text("Mouse wheel - zoom");
             ImGui::SliderFloat("Yaw", &cameraYawDegrees, -180.0f, 180.0f);
-            ImGui::SliderFloat("Pitch", &cameraPitchDegrees, -89.0f, 89.0f);
+            ImGui::SliderFloat("Pitch", &cameraPitchDegrees, 2.0f, 89.0f);
             ImGui::SliderFloat("Distance", &cameraDistance, 2.0f, 20.0f);
             ImGui::End();
 
@@ -1373,6 +1829,12 @@ namespace application {
                 ImGui::SliderFloat("Anim multiplier", &torus.animationMultiplier, 0.0f, 4.0f);
 
                 ImGui::Separator();
+                ImGui::Text("Move with ARROW KEYS (PageUp/PageDown - height)");
+                ImGui::SliderFloat("Position X", &torus.position.x, -5.0f, 5.0f);
+                ImGui::SliderFloat("Position Y", &torus.position.y, 0.2f, 3.5f);
+                ImGui::SliderFloat("Position Z", &torus.position.z, -5.0f, 5.0f);
+
+                ImGui::Separator();
                 ImGui::Combo("Sampling mode", &torus.samplingMode,
                     samplingModeNames, samplingModeCount);
                 ImGui::SliderFloat("Strength", &torus.samplingStrength, 0.0f, 2.0f);
@@ -1402,22 +1864,11 @@ namespace application {
         }
 
         tori[0].name = "Torus 1";
-        tori[0].position = { -2.4f, 0.0f, 0.0f };
+        tori[0].position = { 0.0f, 1.4f, 0.0f }; // тор висит НАД полом (не проваливается в него)
         tori[0].albedoTexture = texture_checker;
         tori[0].samplingMode = 1;
 
-        //tori[1].name = "Torus 2";
-        //tori[1].position = { 0.0f, 0.0f, 0.0f };
-        //tori[1].albedoTexture = texture_rings;
-        //tori[1].animationMultiplier = 0.6f;
-
-        //tori[2].name = "Torus 3";
-        //tori[2].position = { 2.4f, 0.0f, 0.0f };
-        //tori[2].albedoTexture = texture_white;
-        //tori[2].albedoColor[0] = 0.9f;
-        //tori[2].albedoColor[1] = 0.5f;
-        //tori[2].albedoColor[2] = 0.2f;
-        //tori[2].animationMultiplier = 1.6f;
+       
 
         if (!createDescriptorPoolAndSets()) {
             return false;
@@ -1427,7 +1878,19 @@ namespace application {
             updateMaterialDescriptor(tori[i]);
         }
 
+        // ===== ЛАБА: материал пола — шахматная текстура =====
+        updateMaterialDescriptorSet(floorMaterialDescriptorSet, texture_checker);
+
         if (!createTorusMesh()) {
+            return false;
+        }
+        if (!createFloorMesh()) {
+            return false;
+        }
+        if (!createShadowResources()) {
+            return false;
+        }
+        if (!createShadowPipeline()) {
             return false;
         }
         if (!createPipeline()) {
@@ -1469,6 +1932,44 @@ namespace application {
 
         destroyBuffer(torusMesh.indexBuffer);
         destroyBuffer(torusMesh.vertexBuffer);
+        destroyBuffer(floorMesh.indexBuffer);
+        destroyBuffer(floorMesh.vertexBuffer);
+
+        // ===== ЛАБОРАТОРНАЯ 4: уборка ресурсов теней =====
+        destroyBuffer(shadowUniformBuffer);
+        if (shadowPipeline != nullptr) {
+            vkDestroyPipeline(context.device, shadowPipeline, nullptr);
+            shadowPipeline = nullptr;
+        }
+        if (shadowPipelineLayout != nullptr) {
+            vkDestroyPipelineLayout(context.device, shadowPipelineLayout, nullptr);
+            shadowPipelineLayout = nullptr;
+        }
+        if (shadowVertexShader != nullptr) {
+            vkDestroyShaderModule(context.device, shadowVertexShader, nullptr);
+            shadowVertexShader = nullptr;
+        }
+        if (shadowUniformLayout != nullptr) {
+            vkDestroyDescriptorSetLayout(context.device, shadowUniformLayout, nullptr);
+            shadowUniformLayout = nullptr;
+        }
+        if (shadowMapLayout != nullptr) {
+            vkDestroyDescriptorSetLayout(context.device, shadowMapLayout, nullptr);
+            shadowMapLayout = nullptr;
+        }
+        if (shadowSampler != nullptr) {
+            vkDestroySampler(context.device, shadowSampler, nullptr);
+            shadowSampler = nullptr;
+        }
+        if (shadowView != nullptr) {
+            vkDestroyImageView(context.device, shadowView, nullptr);
+            shadowView = nullptr;
+        }
+        if (shadowImage != nullptr) {
+            vmaDestroyImage(context.allocator, shadowImage, shadowAllocation);
+            shadowImage = nullptr;
+            shadowAllocation = nullptr;
+        }
 
         for (Texture& texture : textures) {
             destroyTexture(texture);
@@ -1527,10 +2028,51 @@ namespace application {
         const float t = static_cast<float>(animationTime);
 
         ImGuiIO& io = ImGui::GetIO();
+
+        // ===== ЛАБОРАТОРНАЯ 4: облёт камеры мышью + колесо зума =====
         if (!io.WantCaptureMouse && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
             cameraYawDegrees -= io.MouseDelta.x * 0.3f;
             cameraPitchDegrees = std::clamp(cameraPitchDegrees - io.MouseDelta.y * 0.3f,
-                -89.0f, 89.0f);
+                2.0f, 89.0f);
+        }
+
+        if (!io.WantCaptureMouse) {
+            cameraDistance = std::clamp(cameraDistance - io.MouseWheel * 0.5f, 2.0f, 20.0f);
+        }
+
+        if (!io.WantCaptureKeyboard) {
+            const Vec3 cameraDirection = lab_math::directionFromYawPitch(
+                lab_math::radians(cameraYawDegrees), lab_math::radians(cameraPitchDegrees));
+            // горизонтальная проекция взгляда — чтобы камера не улетала в небо
+            const Vec3 forward = lab_math::normalize(
+                Vec3{ cameraDirection.x, 0.0f, cameraDirection.z });
+            const Vec3 right = Vec3{ forward.z, 0.0f, -forward.x }; // «вправо» от взгляда
+            const float speed = 3.0f * dt;
+
+            if (ImGui::IsKeyDown(ImGuiKey_W)) { orbitCenter = lab_math::add(orbitCenter, lab_math::scale(forward, speed)); }
+            if (ImGui::IsKeyDown(ImGuiKey_S)) { orbitCenter = lab_math::sub(orbitCenter, lab_math::scale(forward, speed)); }
+            if (ImGui::IsKeyDown(ImGuiKey_D)) { orbitCenter = lab_math::add(orbitCenter, lab_math::scale(right, speed)); }
+            if (ImGui::IsKeyDown(ImGuiKey_A)) { orbitCenter = lab_math::sub(orbitCenter, lab_math::scale(right, speed)); }
+            if (ImGui::IsKeyDown(ImGuiKey_E)) { orbitCenter.y += speed; }
+            if (ImGui::IsKeyDown(ImGuiKey_Q)) { orbitCenter.y -= speed; }
+
+            orbitCenter.y = std::clamp(orbitCenter.y, 0.3f, 12.0f); // не проваливаться под пол
+            orbitCenter.x = std::clamp(orbitCenter.x, -8.0f, 8.0f);
+            orbitCenter.z = std::clamp(orbitCenter.z, -8.0f, 8.0f);
+
+            // ===== перемещение ТОРА стрелками: стрелки — по полу, PgUp/PgDn — высота =====
+            const float torusSpeed = 2.0f * dt;
+            Torus& torus = tori[0];
+            if (ImGui::IsKeyDown(ImGuiKey_UpArrow)) { torus.position.z -= torusSpeed; }
+            if (ImGui::IsKeyDown(ImGuiKey_DownArrow)) { torus.position.z += torusSpeed; }
+            if (ImGui::IsKeyDown(ImGuiKey_LeftArrow)) { torus.position.x -= torusSpeed; }
+            if (ImGui::IsKeyDown(ImGuiKey_RightArrow)) { torus.position.x += torusSpeed; }
+            if (ImGui::IsKeyDown(ImGuiKey_PageUp)) { torus.position.y += torusSpeed; }
+            if (ImGui::IsKeyDown(ImGuiKey_PageDown)) { torus.position.y -= torusSpeed; }
+
+            torus.position.x = std::clamp(torus.position.x, -5.0f, 5.0f);
+            torus.position.z = std::clamp(torus.position.z, -5.0f, 5.0f);
+            torus.position.y = std::clamp(torus.position.y, 0.2f, 3.5f);
         }
 
         drawUserInterface();
@@ -1555,6 +2097,30 @@ namespace application {
 
         SceneUniforms scene{};
         lab_math::toColumnMajor(lab_math::multiply(projection, view), scene.viewProjection);
+
+        
+        const Vec3 sunDirection = lab_math::directionFromYawPitch(
+            lab_math::radians(directionalYawDegrees), lab_math::radians(directionalPitchDegrees));
+        const Vec3 sunPosition = lab_math::sub(sceneCenter,
+            lab_math::scale(sunDirection, sunDistance));
+
+        // 2) LookAt: «камера солнца» смотрит в центр сцены (по заданию)
+        const Mat4 sunView = lookAtMatrix(sunPosition, sceneCenter,
+            Vec3{ 0.0f, 1.0f, 0.0f });
+
+        
+        const Mat4 sunProjection = lab_math::orthographic(
+            -shadowArea, shadowArea, -shadowArea, shadowArea,
+            1.0f, sunDistance + 12.0f);
+
+        const Mat4 shadowMatrix = lab_math::multiply(sunProjection, sunView);
+
+        float shadowColumnMajor[16];
+        lab_math::toColumnMajor(shadowMatrix, shadowColumnMajor);
+        std::memcpy(scene.shadowProjection, shadowColumnMajor, sizeof(shadowColumnMajor));
+        // та же матрица — в отдельный буфер для теневого конвейера
+        std::memcpy(shadowUniformBuffer.mapped, shadowColumnMajor, sizeof(shadowColumnMajor));
+
         scene.cameraPosition[0] = cameraPosition.x;
         scene.cameraPosition[1] = cameraPosition.y;
         scene.cameraPosition[2] = cameraPosition.z;
@@ -1620,12 +2186,29 @@ namespace application {
                 updateMaterialDescriptor(torus);
             }
         }
+
+        // ===== ЛАБА: константы пола (слот 1): пол стоит на месте, матрица единичная =====
+        {
+            ObjectUniforms floorObject{};
+            lab_math::toColumnMajor(lab_math::identity(), floorObject.model);
+            floorObject.albedo[0] = 1.0f;
+            floorObject.albedo[1] = 1.0f;
+            floorObject.albedo[2] = 1.0f;
+            floorObject.specular[0] = 0.3f;
+            floorObject.specular[1] = 0.3f;
+            floorObject.specular[2] = 0.3f;
+            floorObject.shininess = 16.0f;
+
+            uint8_t* destination = static_cast<uint8_t*>(objectUniformBuffer.mapped) +
+                floorObjectSlot * objectUniformStride;
+            std::memcpy(destination, &floorObject, sizeof(floorObject));
+        }
     }
 
     void render(const graphics::internal::FrameData& fd) {
         VkCommandBuffer commandBuffer = fd.command_buffer;
 
-        // 1. ���������� � �������� ������ � ��������� �����
+        // 1. Сбрасываем и начинаем запись в командный буфер
         vkResetCommandBuffer(commandBuffer, 0);
 
         const VkCommandBufferBeginInfo beginInfo = {
@@ -1637,7 +2220,125 @@ namespace application {
             return;
         }
 
-        // 2. ����������� ������� (���� + �������, ��� ��� � render_pass 2 ����������)
+        
+        const VkImageMemoryBarrier toAttachment = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = shadowImage,
+            .subresourceRange = {
+                .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+
+        vkCmdPipelineBarrier(commandBuffer,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &toAttachment);
+
+        // 3. Начинаем динамический рендеринг: единственный «attachment» — глубина
+        const VkRenderingAttachmentInfo depthAttachment = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = shadowView,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = {.depthStencil = { 1.0f, 0 } },
+        };
+
+        const VkRenderingInfo renderingInfo = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {
+                .offset = { 0, 0 },
+                .extent = { shadowMapSize, shadowMapSize },
+            },
+            .layerCount = 1,
+            .colorAttachmentCount = 0, // цвета нет — только глубина
+            .pColorAttachments = nullptr,
+            .pDepthAttachment = &depthAttachment,
+        };
+
+        vkCmdBeginRendering(commandBuffer, &renderingInfo);
+
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline);
+
+        const VkViewport shadowViewport = {
+            .x = 0.0f,
+            .y = 0.0f,
+            .width = static_cast<float>(shadowMapSize),
+            .height = static_cast<float>(shadowMapSize),
+            .minDepth = 0.0f,
+            .maxDepth = 1.0f,
+        };
+        const VkRect2D shadowScissor = {
+            .offset = { 0, 0 },
+            .extent = { shadowMapSize, shadowMapSize },
+        };
+
+        vkCmdSetViewport(commandBuffer, 0, 1, &shadowViewport);
+        vkCmdSetScissor(commandBuffer, 0, 1, &shadowScissor);
+
+        // сдвиг глубины ИЗ СЛАЙДЕРА (это и есть depth bias из задания)
+        vkCmdSetDepthBias(commandBuffer, shadowDepthBias, 0.0f, 1.0f);
+
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            shadowPipelineLayout, 0, 1, &shadowUniformDescriptorSet, 0, nullptr);
+
+        // рисуем в карту теней ту же сцену: сначала пол, потом тор
+        const VkDeviceSize shadowZeroOffset = 0;
+        const uint32_t shadowFloorOffset =
+            static_cast<uint32_t>(floorObjectSlot * objectUniformStride);
+
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            shadowPipelineLayout, 1, 1, &objectDescriptorSet, 1, &shadowFloorOffset);
+        vkCmdBindVertexBuffers(commandBuffer, 0, 1,
+            &floorMesh.vertexBuffer.buffer, &shadowZeroOffset);
+        vkCmdBindIndexBuffer(commandBuffer, floorMesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(commandBuffer, floorMesh.indexCount, 1, 0, 0, 0);
+
+        const uint32_t shadowTorusOffset = 0;
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            shadowPipelineLayout, 1, 1, &objectDescriptorSet, 1, &shadowTorusOffset);
+        vkCmdBindVertexBuffers(commandBuffer, 0, 1,
+            &torusMesh.vertexBuffer.buffer, &shadowZeroOffset);
+        vkCmdBindIndexBuffer(commandBuffer, torusMesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(commandBuffer, torusMesh.indexCount, 1, 0, 0, 0);
+
+        vkCmdEndRendering(commandBuffer);
+
+        // 4. Барьер: переводим карту теней в состояние «чтение из шейдера»
+        const VkImageMemoryBarrier toShaderRead = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = shadowImage,
+            .subresourceRange = {
+                .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+
+        vkCmdPipelineBarrier(commandBuffer,
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &toShaderRead);
+
+        
         const VkClearValue clearValues[2] = {
             {.color = {{0.02f, 0.02f, 0.04f, 1.0f}} },
             {.depthStencil = { 1.0f, 0 } },
@@ -1657,11 +2358,12 @@ namespace application {
 
         vkCmdBeginRenderPass(commandBuffer, &passBegin, VK_SUBPASS_CONTENTS_INLINE);
 
+        
         const VkViewport viewport = {
             .x = 0.0f,
-            .y = 0.0f,
+            .y = static_cast<float>(context.swapchain_extent.height),
             .width = static_cast<float>(context.swapchain_extent.width),
-            .height = static_cast<float>(context.swapchain_extent.height),
+            .height = -static_cast<float>(context.swapchain_extent.height),
             .minDepth = 0.0f,
             .maxDepth = 1.0f,
         };
@@ -1678,6 +2380,28 @@ namespace application {
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
             pipelineLayout, 0, 1, &sceneDescriptorSet, 0, nullptr);
 
+        // ===== ЛАБОРАТОРНАЯ 4: карта теней одна для всех объектов — привязываем раз =====
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            pipelineLayout, 3, 1, &shadowMapDescriptorSet, 0, nullptr);
+
+        // ===== ЛАБА: сначала рисуем пол (тот же конвейер, свой материал и свой слот констант) =====
+        SamplingConstants floorSampling = {}; // mode = 0 — без искажений текстуры
+        vkCmdPushConstants(commandBuffer, pipelineLayout,
+            VK_SHADER_STAGE_FRAGMENT_BIT,
+            0, sizeof(floorSampling), &floorSampling);
+
+        const VkDeviceSize floorZeroOffset = 0;
+        const uint32_t floorDynamicOffset =
+            static_cast<uint32_t>(floorObjectSlot * objectUniformStride);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            pipelineLayout, 1, 1, &objectDescriptorSet, 1, &floorDynamicOffset);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            pipelineLayout, 2, 1, &floorMaterialDescriptorSet, 0, nullptr);
+        vkCmdBindVertexBuffers(commandBuffer, 0, 1, &floorMesh.vertexBuffer.buffer, &floorZeroOffset);
+        vkCmdBindIndexBuffer(commandBuffer, floorMesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(commandBuffer, floorMesh.indexCount, 1, 0, 0, 0);
+
+        // ===== потом тора =====
         const VkDeviceSize zeroOffset = 0;
         vkCmdBindVertexBuffers(commandBuffer, 0, 1, &torusMesh.vertexBuffer.buffer, &zeroOffset);
         vkCmdBindIndexBuffer(commandBuffer, torusMesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -1713,7 +2437,7 @@ namespace application {
 
         vkCmdEndRenderPass(commandBuffer);
 
-        // 3. ��������� ������ ������
+        // 7. Завершаем запись команд
         vkEndCommandBuffer(commandBuffer);
     }
 

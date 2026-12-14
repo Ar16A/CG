@@ -19,7 +19,7 @@ elseif(APPLE)
 	target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 elseif(WIN32)
 	if(MSVC)
-		target_compile_options(${PROJECT_NAME} PRIVATE /W4 /wd4201 /utf-8)
+		target_compile_options(${PROJECT_NAME} PRIVATE /W4 /wd4201 /wd4324 /utf-8)
 		target_link_options(${PROJECT_NAME} PRIVATE /subsystem:windows /entry:mainCRTStartup)
 	else()
 		target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
@@ -33,8 +33,8 @@ endif()
 set_target_properties(${PROJECT_NAME} PROPERTIES CXX_STANDARD_REQUIRED TRUE CXX_STANDARD 20)
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
-    SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
-    TEXTURE_DIR="${CMAKE_SOURCE_DIR}/textures"
+	SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders"
+	TEXTURE_DIR="${CMAKE_SOURCE_DIR}/textures"
 )
 
 FetchContent_Declare(
@@ -93,6 +93,10 @@ target_sources(${PROJECT_NAME} PRIVATE
 	${imgui_SOURCE_DIR}/imgui_demo.cpp
 )
 
+# Ensure directories exist
+file(MAKE_DIRECTORY "${CMAKE_SOURCE_DIR}/shaders")
+file(MAKE_DIRECTORY "${CMAKE_SOURCE_DIR}/textures")
+
 find_program(GLSLC_FOUND glslc)
 if(GLSLC_FOUND)
 	set(_SHADER_BINARIES)
@@ -112,12 +116,19 @@ if(GLSLC_FOUND)
 		list(APPEND _SHADER_BINARIES ${SHADER_BINARY_PATH})
 	endmacro()
 
-
 	compile_shader(torus.vert)
 	compile_shader(torus.frag)
+	compile_shader(shadow.vert)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)
 else()
 	message(WARNING "glslc not found: shaders will not be compiled (install the Vulkan SDK)")
 endif()
+
+# Copy textures folder next to the executable so it works from any working directory
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_SOURCE_DIR}/textures" "$<TARGET_FILE_DIR:${PROJECT_NAME}>/textures"
+	COMMENT "Copying textures/ to output directory"
+)
